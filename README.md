@@ -109,6 +109,19 @@ public class MainPlugin extends JavaPlugin {
 
 ---
 
+## Saving big config files
+
+`Configuration.markDirty()` copies the whole file on the main thread at the next `saveIfDirty()`. With an entry per player that adds up: about 17 ms for 20,000 players.
+
+Pass the entry you changed and only that one is copied:
+
+```java
+players.set(uuid, section);
+players.markDirty(uuid);   // saved by the next players.saveIfDirty()
+```
+
+Mark every entry you touch this way. Changes you don't mark aren't saved until the next full save.
+
 # Contributing
 See something Bookshelf doesn't support, a bug or something that may be useful? We welcome contributions to improve the Bookshelf API. Open an issue [here](https://github.com/Lodestones/Bookshelf/issues).
 

@@ -11,6 +11,8 @@ import java.net.URL;
 import java.util.UUID;
 
 public class MojangProfile {
+    private static final int TIMEOUT_MS = 5_000;
+
     private final UUID uuid;
     private final String username;
 
@@ -48,6 +50,8 @@ public class MojangProfile {
         URL url = new URL(apiEndpoint);
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setRequestMethod("GET");
+        connection.setConnectTimeout(TIMEOUT_MS);
+        connection.setReadTimeout(TIMEOUT_MS);
         if (connection.getResponseCode() != HttpURLConnection.HTTP_OK) return null;
         StringBuilder response = new StringBuilder();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(connection.getInputStream()))) {

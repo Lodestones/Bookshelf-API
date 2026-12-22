@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -43,6 +44,16 @@ public class Configuration {
     protected YamlConfiguration config;
     protected final String filePath;
     private final AtomicBoolean dirty = new AtomicBoolean(false);
+
+    /** Top-level entries that changed since the last save. */
+    private final Set<String> dirtyEntries = ConcurrentHashMap.newKeySet();
+
+    /**
+     * What the file holds, so a save only needs the entries that changed. Null until something needs
+     * it. Only touched by a save, never by the main thread.
+     */
+    private Map<String, Object> written;
+
     /**
      * Shared by every configuration, because a thread per file would be one per config a plugin
      * owns. Single-threaded as well as shared, so two saves can never interleave on disk.
@@ -100,6 +111,7 @@ public class Configuration {
      */
     public void save() {
         dirty.set(false);
+        dirtyEntries.clear();
         File configFile = new File(plugin.getDataFolder() + File.separator + filePath);
         submitSave(configFile);
     }
@@ -113,6 +125,21 @@ public class Configuration {
     }
 
     /**
+     * Marks one entry as changed, so the next {@link #saveIfDirty()} copies that entry and not the
+     * whole file. Use this on files with an entry per player. Everything under the same top-level key
+     * is saved with it.
+     */
+    public void markDirty(@NotNull String path) {
+        int dot = path.indexOf('.');
+        dirtyEntries.add(dot == -1 ? path : path.substring(0, dot));
+    }
+
+    /** See {@link #markDirty(String)}. */
+    public void markDirty(@NotNull UUID path) {
+        markDirty(path.toString());
+    }
+
+    /**
      * Saves the configuration to disk only if it has been marked dirty.
      * Serialisation happens asynchronously to avoid blocking the main thread.
      *
@@ -120,10 +147,21 @@ public class Configuration {
      */
     public boolean saveIfDirty() {
         if (dirty.compareAndSet(true, false)) {
+            dirtyEntries.clear();
             submitSave(new File(plugin.getDataFolder() + File.separator + filePath));
             return true;
         }
-        return false;
+        if (dirtyEntries.isEmpty()) return false;
+
+        // Taken off the list before the copy, so a change made meanwhile goes into the next save.
+        Map<String, Object> changes = new LinkedHashMap<>();
+        for (String entry : List.copyOf(dirtyEntries)) {
+            dirtyEntries.remove(entry);
+            changes.put(entry, deepCopy(config.get(entry)));
+        }
+        File configFile = new File(plugin.getDataFolder() + File.separator + filePath);
+        submit(() -> saveChanges(changes, configFile));
+        return true;
     }
 
     /**
@@ -151,12 +189,38 @@ public class Configuration {
     /** Snapshots on the calling thread, then serialises and writes on the shared one. */
     private void submitSave(File configFile) {
         Map<String, Object> snapshot = snapshot();
+        submit(() -> {
+            written = snapshot;
+            saveSnapshot(snapshot, configFile);
+        });
+    }
+
+    private static void submit(Runnable save) {
         try {
-            SAVES.submit(() -> saveSnapshot(snapshot, configFile));
+            SAVES.submit(save);
         } catch (RejectedExecutionException shuttingDown) {
             // Nothing is going to run it, so write it here rather than lose it.
-            saveSnapshot(snapshot, configFile);
+            save.run();
         }
+    }
+
+    private void saveChanges(Map<String, Object> changes, File configFile) {
+        if (written == null) {
+            try {
+                YamlConfiguration onDisk = new YamlConfiguration();
+                onDisk.load(configFile);
+                written = snapshot(onDisk);
+            } catch (Exception unreadable) {
+                // Saving only the changes would wipe everybody else. Do a full save next time instead.
+                dirty.set(true);
+                return;
+            }
+        }
+        changes.forEach((entry, value) -> {
+            if (value == null) written.remove(entry);
+            else written.put(entry, value);
+        });
+        saveSnapshot(written, configFile);
     }
 
     /**
@@ -164,8 +228,11 @@ public class Configuration {
      * This allows the snapshot to be safely passed to a background executor without
      * risk of ConcurrentModificationException from the main thread mutating the config.
      */
-    @SuppressWarnings("unchecked")
     private Map<String, Object> snapshot() {
+        return snapshot(config);
+    }
+
+    private static Map<String, Object> snapshot(YamlConfiguration config) {
         Map<String, Object> result = new LinkedHashMap<>();
         for (String key : config.getKeys(false)) {
             Object value = config.get(key);
@@ -178,8 +245,7 @@ public class Configuration {
      * Recursively copies a value, converting ConfigurationSections to LinkedHashMaps
      * and Lists to ArrayList to ensure the snapshot is mutable and independent.
      */
-    @SuppressWarnings("unchecked")
-    private Object deepCopy(Object value) {
+    private static Object deepCopy(Object value) {
         if (value instanceof ConfigurationSection section) {
             Map<String, Object> copy = new LinkedHashMap<>();
             for (String key : section.getKeys(false)) {
@@ -459,6 +525,9 @@ public class Configuration {
         }
 
         config.load(configFile);
+        // The file may have been edited by hand, so forget what we thought was in it.
+        dirtyEntries.clear();
+        submit(() -> written = null);
         return true;
     }
 
